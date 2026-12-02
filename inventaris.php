@@ -1,127 +1,205 @@
 <?php
-session_start();
+require_once __DIR__ . '/includes/auth.php';
+require_login();
+
 $statusFilter = $_GET['status'] ?? '';
-include __DIR__ . '/config/koneksi.php';
-include 'ai.php';
+require_once __DIR__ . '/config/koneksi.php';
+require_once __DIR__ . '/ai.php';
 
-$toast = '';
-$toastType = '';
+$toast = $_SESSION['toast'] ?? '';
+$toastType = $_SESSION['toast_type'] ?? '';
+unset($_SESSION['toast'], $_SESSION['toast_type']);
 
-// ================= EDIT STOK =================
-if(isset($_POST['edit_stok'])){
-    $id     = intval($_POST['id']);
-    $jumlah = $_POST['jumlah_baru'];
-    $lokasi = trim($_POST['lokasi_baru'] ?? '');
-
-    if($jumlah === '' || !is_numeric($jumlah) || intval($jumlah) < 0){
-        $toast     = "Input tidak valid.\nPeriksa kembali jumlah yang dimasukkan.";
-        $toastType = 'error';
-    } else {
-        $jumlah = intval($jumlah);
-        $status_baru = $jumlah <= 0 ? 'Habis' : ($jumlah <= 5 ? 'On Hold' : 'Available');
-        
-        $stmt = $conn->prepare("UPDATE barang SET jumlah = ?, jumlah_baik = ?, status = ?, lokasi = ? WHERE id = ?");
-        $stmt->bind_param("iissi", $jumlah, $jumlah, $status_baru, $lokasi, $id);
-        $stmt->execute();
-        
-        $toast     = "Stok dan lokasi berhasil diperbarui.";
-        $toastType = 'success';
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (!verify_csrf($_POST['csrf_token'] ?? '')) {
+        $_SESSION['toast'] = "Token keamanan tidak valid. Silakan muat ulang halaman.";
+        $_SESSION['toast_type'] = 'error';
+        header("Location: inventaris.php" . ($statusFilter !== '' ? '?status=' . urlencode($statusFilter) : ''));
+        exit;
     }
-}
 
-// ================= TAMBAH STOK =================
-if(isset($_POST['tambah_stok'])){
-    $id     = intval($_POST['id']);
-    $tambah = $_POST['tambah'];
+    // ================= EDIT STOK =================
+    if (isset($_POST['edit_stok'])) {
+        $id     = intval($_POST['id'] ?? 0);
+        $jumlah = $_POST['jumlah_baru'] ?? '';
+        $lokasi = trim($_POST['lokasi_baru'] ?? '');
 
-    if($tambah === '' || !is_numeric($tambah) || intval($tambah) <= 0){
-        $toast     = "Input tidak valid.\nPeriksa kembali jumlah yang dimasukkan.";
-        $toastType = 'error';
-    } else {
-        $tambah = intval($tambah);
-        
-        $stmt = $conn->prepare("
-            UPDATE barang 
-            SET jumlah = jumlah + ?,
-                jumlah_baik = jumlah_baik + ?,
-                status = CASE 
-                    WHEN jumlah + ? <= 0 THEN 'Habis'
-                    WHEN jumlah + ? <= 5 THEN 'On Hold'
-                    ELSE 'Available'
-                END
-            WHERE id = ?
-        ");
-        $stmt->bind_param("iiiii", $tambah, $tambah, $tambah, $tambah, $id);
-        $stmt->execute();
-        
-        $toast     = "Stok berhasil ditambahkan.\nData inventaris telah diperbarui.";
-        $toastType = 'success';
-    }
-}
-
-// ================= REJECT =================
-if(isset($_POST['reject_barang'])){
-    $id            = intval($_POST['id']);
-    $jumlah_reject = $_POST['jumlah_reject'];
-
-    if($jumlah_reject === '' || !is_numeric($jumlah_reject) || intval($jumlah_reject) <= 0){
-        $toast     = "Input tidak valid.\nPeriksa kembali jumlah yang dimasukkan.";
-        $toastType = 'error';
-    } else {
-        $jumlah_reject = intval($jumlah_reject);
-        
-        $stmt_cek = $conn->prepare("SELECT jumlah, nama, sku FROM barang WHERE id=?");
-        $stmt_cek->bind_param("i", $id);
-        $stmt_cek->execute();
-        $barang = $stmt_cek->get_result()->fetch_assoc();
-
-        if($jumlah_reject > $barang['jumlah']){
-            $toast     = "Jumlah reject melebihi stok tersedia.\nSilakan masukkan angka yang benar.";
-            $toastType = 'error';
+        if ($id <= 0 || $jumlah === '' || !is_numeric($jumlah) || intval($jumlah) < 0) {
+            $_SESSION['toast'] = "Input tidak valid.\nPeriksa kembali jumlah yang dimasukkan.";
+            $_SESSION['toast_type'] = 'error';
         } else {
-            $sisa = $barang['jumlah'] - $jumlah_reject;
-            $status_baru = $sisa <= 0 ? 'Habis' : ($sisa <= 5 ? 'On Hold' : 'Available');
-            
-            $stmt_upd = $conn->prepare("UPDATE barang SET jumlah = ?, jumlah_baik = ?, jumlah_reject = jumlah_reject + ?, status = ? WHERE id=?");
-            $stmt_upd->bind_param("iiisi", $sisa, $sisa, $jumlah_reject, $status_baru, $id);
-            $stmt_upd->execute();
-            
-            // Catat ke barang_reject
-            $nama      = $barang['nama'];
-            $sku       = $barang['sku'] ?? '';
-            $alasan    = trim($_POST['alasan_reject'] ?? 'Rusak di gudang');
-            $sumber    = 'inventaris';
-            
-            $stmt_rej = $conn->prepare("INSERT INTO barang_reject (nama_barang, sku, jumlah, sumber, alasan) VALUES (?, ?, ?, ?, ?)");
-            $stmt_rej->bind_param("ssiss", $nama, $sku, $jumlah_reject, $sumber, $alasan);
-            $stmt_rej->execute();
-            
-            $toast     = "$jumlah_reject unit ditandai rusak.\nStok dikurangi dari inventaris.";
-            $toastType = 'reject';
+            $jumlah = intval($jumlah);
+            $conn->begin_transaction();
+            try {
+                $cek = $conn->prepare("SELECT status FROM barang WHERE id = ? FOR UPDATE");
+                $cek->bind_param("i", $id);
+                $cek->execute();
+                $row = $cek->get_result()->fetch_assoc();
+                $cek->close();
+
+                if (!$row) {
+                    throw new RuntimeException("Barang tidak ditemukan.");
+                }
+
+                $status_baru = resolve_db_stock_status($jumlah, ($row['status'] === 'On Hold' && $jumlah > 0) ? 'On Hold' : 'Available');
+                $stmt = $conn->prepare("UPDATE barang SET jumlah = ?, jumlah_baik = ?, status = ?, lokasi = ? WHERE id = ?");
+                $stmt->bind_param("iissi", $jumlah, $jumlah, $status_baru, $lokasi, $id);
+                $stmt->execute();
+                $stmt->close();
+
+                $conn->commit();
+                $_SESSION['toast'] = "Stok dan lokasi berhasil diperbarui.";
+                $_SESSION['toast_type'] = 'success';
+            } catch (Throwable $ex) {
+                $conn->rollback();
+                error_log('[inventaris edit_stok] ' . $ex->getMessage());
+                $_SESSION['toast'] = "Gagal memperbarui stok barang.";
+                $_SESSION['toast_type'] = 'error';
+            }
         }
+        header("Location: inventaris.php");
+        exit;
     }
-}
 
-// ================= ON HOLD =================
-if(isset($_POST['onhold_barang'])){
-    $id = intval($_POST['id']);
-    $stmt = $conn->prepare("UPDATE barang SET status = 'On Hold' WHERE id=?");
-    $stmt->bind_param("i", $id);
-    $stmt->execute();
-    
-    $toast     = "Barang dipindahkan ke status On Hold.";
-    $toastType = 'success';
-}
+    // ================= TAMBAH STOK =================
+    if (isset($_POST['tambah_stok'])) {
+        $id     = intval($_POST['id'] ?? 0);
+        $tambah = $_POST['tambah'] ?? '';
 
-// ================= HAPUS =================
-if(isset($_GET['hapus'])){
-    $id = intval($_GET['hapus']);
-    $stmt = $conn->prepare("DELETE FROM barang WHERE id=?");
-    $stmt->bind_param("i", $id);
-    $stmt->execute();
-    
-    header("Location: inventaris.php");
-    exit;
+        if ($id <= 0 || $tambah === '' || !is_numeric($tambah) || intval($tambah) <= 0) {
+            $_SESSION['toast'] = "Input tidak valid.\nPeriksa kembali jumlah yang dimasukkan.";
+            $_SESSION['toast_type'] = 'error';
+        } else {
+            $tambah = intval($tambah);
+            $conn->begin_transaction();
+            try {
+                $cek = $conn->prepare("SELECT jumlah, jumlah_baik, status FROM barang WHERE id = ? FOR UPDATE");
+                $cek->bind_param("i", $id);
+                $cek->execute();
+                $row = $cek->get_result()->fetch_assoc();
+                $cek->close();
+
+                if (!$row) {
+                    throw new RuntimeException("Barang tidak ditemukan.");
+                }
+
+                $newJumlah = (int)$row['jumlah'] + $tambah;
+                $newBaik   = (int)$row['jumlah_baik'] + $tambah;
+                $newStatus = resolve_db_stock_status($newJumlah, $row['status'] === 'On Hold' ? 'On Hold' : 'Available');
+
+                $stmt = $conn->prepare("UPDATE barang SET jumlah = ?, jumlah_baik = ?, status = ? WHERE id = ?");
+                $stmt->bind_param("iisi", $newJumlah, $newBaik, $newStatus, $id);
+                $stmt->execute();
+                $stmt->close();
+
+                $conn->commit();
+                $_SESSION['toast'] = "Stok berhasil ditambahkan.\nData inventaris telah diperbarui.";
+                $_SESSION['toast_type'] = 'success';
+            } catch (Throwable $ex) {
+                $conn->rollback();
+                error_log('[inventaris tambah_stok] ' . $ex->getMessage());
+                $_SESSION['toast'] = "Gagal menambahkan stok barang.";
+                $_SESSION['toast_type'] = 'error';
+            }
+        }
+        header("Location: inventaris.php");
+        exit;
+    }
+
+    // ================= REJECT =================
+    if (isset($_POST['reject_barang'])) {
+        $id            = intval($_POST['id'] ?? 0);
+        $jumlah_reject = $_POST['jumlah_reject'] ?? '';
+        $alasan        = trim($_POST['alasan_reject'] ?? '');
+        if ($alasan === '') {
+            $alasan = 'Rusak di gudang';
+        }
+
+        if ($id <= 0 || $jumlah_reject === '' || !is_numeric($jumlah_reject) || intval($jumlah_reject) <= 0) {
+            $_SESSION['toast'] = "Input tidak valid.\nPeriksa kembali jumlah yang dimasukkan.";
+            $_SESSION['toast_type'] = 'error';
+        } else {
+            $jumlah_reject = intval($jumlah_reject);
+            $conn->begin_transaction();
+            try {
+                $stmt_cek = $conn->prepare("SELECT jumlah, nama, sku, status FROM barang WHERE id = ? FOR UPDATE");
+                $stmt_cek->bind_param("i", $id);
+                $stmt_cek->execute();
+                $barang = $stmt_cek->get_result()->fetch_assoc();
+                $stmt_cek->close();
+
+                if (!$barang) {
+                    throw new RuntimeException("Barang tidak ditemukan.");
+                }
+
+                if ($jumlah_reject > (int)$barang['jumlah']) {
+                    $conn->rollback();
+                    $_SESSION['toast'] = "Jumlah reject melebihi stok tersedia.\nSilakan masukkan angka yang benar.";
+                    $_SESSION['toast_type'] = 'error';
+                } else {
+                    $sisa = (int)$barang['jumlah'] - $jumlah_reject;
+                    $status_baru = resolve_db_stock_status($sisa, $barang['status']);
+
+                    $stmt_upd = $conn->prepare("UPDATE barang SET jumlah = ?, jumlah_baik = ?, jumlah_reject = jumlah_reject + ?, status = ? WHERE id = ?");
+                    $stmt_upd->bind_param("iiisi", $sisa, $sisa, $jumlah_reject, $status_baru, $id);
+                    $stmt_upd->execute();
+                    $stmt_upd->close();
+
+                    $nama   = $barang['nama'];
+                    $sku    = $barang['sku'] ?? '';
+                    $sumber = 'inventaris';
+
+                    $stmt_rej = $conn->prepare("INSERT INTO barang_reject (nama_barang, sku, jumlah, sumber, alasan) VALUES (?, ?, ?, ?, ?)");
+                    $stmt_rej->bind_param("ssiss", $nama, $sku, $jumlah_reject, $sumber, $alasan);
+                    $stmt_rej->execute();
+                    $stmt_rej->close();
+
+                    $conn->commit();
+                    $_SESSION['toast'] = "$jumlah_reject unit ditandai rusak.\nStok dikurangi dari inventaris.";
+                    $_SESSION['toast_type'] = 'reject';
+                }
+            } catch (Throwable $ex) {
+                $conn->rollback();
+                error_log('[inventaris reject_barang] ' . $ex->getMessage());
+                $_SESSION['toast'] = "Gagal memproses barang reject.";
+                $_SESSION['toast_type'] = 'error';
+            }
+        }
+        header("Location: inventaris.php");
+        exit;
+    }
+
+    // ================= ON HOLD =================
+    if (isset($_POST['onhold_barang'])) {
+        $id = intval($_POST['id'] ?? 0);
+        if ($id > 0) {
+            $stmt = $conn->prepare("UPDATE barang SET status = 'On Hold' WHERE id = ?");
+            $stmt->bind_param("i", $id);
+            $stmt->execute();
+            $stmt->close();
+
+            $_SESSION['toast'] = "Barang dipindahkan ke status On Hold.";
+            $_SESSION['toast_type'] = 'success';
+        }
+        header("Location: inventaris.php");
+        exit;
+    }
+
+    // ================= HAPUS =================
+    if (isset($_POST['hapus_barang'])) {
+        $id = intval($_POST['id'] ?? 0);
+        if ($id > 0) {
+            $stmt = $conn->prepare("DELETE FROM barang WHERE id = ?");
+            $stmt->bind_param("i", $id);
+            $stmt->execute();
+            $stmt->close();
+
+            $_SESSION['toast'] = "Barang berhasil dihapus dari inventaris.";
+            $_SESSION['toast_type'] = 'success';
+        }
+        header("Location: inventaris.php");
+        exit;
+    }
 }
 ?>
 <!DOCTYPE html>
@@ -162,10 +240,12 @@ if(isset($_GET['hapus'])){
                 <input type="text" id="searchInput" placeholder="Cari berdasarkan nama atau SKU...">
             </div>
             <div class="filter-group">
-                <a href="inventaris.php"                 class="filter-tab <?= ($statusFilter == '')          ? 'active' : '' ?>">Semua</a>
-                <a href="inventaris.php?status=On Hold"  class="filter-tab <?= ($statusFilter == 'On Hold')   ? 'active' : '' ?>">Ditahan</a>
-                <a href="inventaris.php?status=Available" class="filter-tab <?= ($statusFilter == 'Available') ? 'active' : '' ?>">Dirilis</a>
-                <a href="inventaris.php?status=Reject"   class="filter-tab <?= ($statusFilter == 'Reject')    ? 'active' : '' ?>">Ditolak</a>
+                <a href="inventaris.php"                   class="filter-tab <?= ($statusFilter == '')          ? 'active' : '' ?>">Semua</a>
+                <a href="inventaris.php?status=Available"  class="filter-tab <?= ($statusFilter == 'Available') ? 'active' : '' ?>">Available</a>
+                <a href="inventaris.php?status=Low Stock"  class="filter-tab <?= ($statusFilter == 'Low Stock') ? 'active' : '' ?>">Low Stock</a>
+                <a href="inventaris.php?status=On Hold"    class="filter-tab <?= ($statusFilter == 'On Hold')   ? 'active' : '' ?>">On Hold</a>
+                <a href="inventaris.php?status=Habis"      class="filter-tab <?= ($statusFilter == 'Habis')     ? 'active' : '' ?>">Out of Stock</a>
+                <a href="inventaris.php?status=Reject"     class="filter-tab <?= ($statusFilter == 'Reject')    ? 'active' : '' ?>">Reject</a>
             </div>
             <div class="action-buttons">
                 <button class="btn-outline">
@@ -197,7 +277,11 @@ if(isset($_GET['hapus'])){
                 </thead>
                 <tbody id="tableBody">
                 <?php
-                if ($statusFilter != '') {
+                if ($statusFilter === 'Low Stock') {
+                    $data = $conn->query("SELECT * FROM barang WHERE jumlah > 0 AND jumlah <= 5 AND status NOT IN ('On Hold', 'Reject') ORDER BY id DESC");
+                } elseif ($statusFilter === 'Habis') {
+                    $data = $conn->query("SELECT * FROM barang WHERE jumlah <= 0 OR status = 'Habis' ORDER BY id DESC");
+                } elseif ($statusFilter !== '') {
                     $stmt = $conn->prepare("SELECT * FROM barang WHERE status = ? ORDER BY id DESC");
                     $stmt->bind_param("s", $statusFilter);
                     $stmt->execute();
@@ -207,68 +291,59 @@ if(isset($_GET['hapus'])){
                 }
 
                 while($row = $data->fetch_assoc()):
-                    if ($row['jumlah'] <= 0) {
-                        $status      = 'Habis';
-                        $statusClass = 'status-red';
-                    } elseif ($row['jumlah'] <= 5) {
-                        $status      = 'Hampir Habis';
-                        $statusClass = 'status-amber';
-                    } else {
-                        $status      = $row['status'];
-                        $statusClass = match($status) {
-                            'Available' => 'status-green',
-                            'On Hold'   => 'status-amber',
-                            'Reject'    => 'status-red',
-                            default     => 'status-blue'
-                        };
-                    }
-                    $namaJs = addslashes(htmlspecialchars($row['nama']));
+                    $displayStatus = get_stock_display((int)$row['jumlah'], (string)$row['status']);
+                    $status      = $displayStatus['label'];
+                    $statusClass = $displayStatus['class'];
+                    $displaySku  = !empty($row['sku']) ? $row['sku'] : 'BRG-' . $row['id'];
+                    $namaEsc     = e($row['nama']);
                 ?>
-                <tr data-nama="<?= strtolower(htmlspecialchars($row['nama'])) ?>"
-                    data-sku="brg-<?= strtolower($row['id']) ?>">
-                    <td><div class="item-name"><?= htmlspecialchars($row['nama']) ?></div></td>
-                    <td class="text-sku">BRG-<?= $row['id'] ?></td>
-                    <td><span class="qty-mono"><?= $row['jumlah'] ?></span></td>
-                    <td><span class="badge <?= $statusClass ?>"><?= $status ?></span></td>
-                    <td><?= htmlspecialchars($row['lokasi'] ?? '-') ?></td>
-                    <td><?= htmlspecialchars($row['catatan'] ?? '-') ?></td>
+                <tr data-nama="<?= strtolower($namaEsc) ?>"
+                    data-sku="<?= strtolower(e($displaySku)) ?>">
+                    <td><div class="item-name"><?= $namaEsc ?></div></td>
+                    <td class="text-sku"><?= e($displaySku) ?></td>
+                    <td><span class="qty-mono"><?= (int)$row['jumlah'] ?></span></td>
+                    <td><span class="badge <?= e($statusClass) ?>"><?= e($status) ?></span></td>
+                    <td><?= e($row['lokasi'] ?: '-') ?></td>
+                    <td><?= e($row['catatan'] ?: '-') ?></td>
                     <td class="text-date"><?= $row['created_at'] ? date('d M Y', strtotime($row['created_at'])) : '-' ?></td>
                     <td class="text-date"><?= $row['updated_at'] ? date('d M Y', strtotime($row['updated_at'])) : '-' ?></td>
                     <td>
                         <div class="action-cell">
                             <button type="button" class="btn-action btn-edit"
-                                    data-id="<?= $row['id'] ?>"
-                                    data-nama="<?= $namaJs ?>"
-                                    data-jumlah="<?= $row['jumlah'] ?>"
-                                    data-lokasi="<?= htmlspecialchars($row['lokasi'] ?? '') ?>">
+                                    data-id="<?= (int)$row['id'] ?>"
+                                    data-nama="<?= $namaEsc ?>"
+                                    data-jumlah="<?= (int)$row['jumlah'] ?>"
+                                    data-lokasi="<?= e($row['lokasi'] ?? '') ?>">
                                 <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
                                 Edit
                             </button>
                             <button type="button" class="btn-action btn-stok"
-                                    data-id="<?= $row['id'] ?>"
-                                    data-nama="<?= $namaJs ?>">
+                                    data-id="<?= (int)$row['id'] ?>"
+                                    data-nama="<?= $namaEsc ?>">
                                 <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                                 Stok
                             </button>
                             <button type="button" class="btn-action btn-hold"
-                                    data-id="<?= $row['id'] ?>"
-                                    data-nama="<?= $namaJs ?>">
+                                    data-id="<?= (int)$row['id'] ?>"
+                                    data-nama="<?= $namaEsc ?>">
                                 <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><circle cx="12" cy="12" r="10"/><line x1="10" y1="15" x2="10" y2="9"/><line x1="14" y1="15" x2="14" y2="9"/></svg>
                                 Tahan
                             </button>
                             <button type="button" class="btn-action btn-reject"
-                                    data-id="<?= $row['id'] ?>"
-                                    data-nama="<?= $namaJs ?>"
-                                    data-stok="<?= $row['jumlah'] ?>">
+                                    data-id="<?= (int)$row['id'] ?>"
+                                    data-nama="<?= $namaEsc ?>"
+                                    data-stok="<?= (int)$row['jumlah'] ?>">
                                 <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
                                 Reject
                             </button>
-                            <a href="?hapus=<?= $row['id'] ?>"
-                               onclick="return confirm('Hapus barang ini?')"
-                               class="btn-action btn-hapus">
-                                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4h6v2"/></svg>
-                                Hapus
-                            </a>
+                            <form method="POST" style="display:inline;" onsubmit="return confirm('Hapus barang ini?')">
+                                <?= csrf_field() ?>
+                                <input type="hidden" name="id" value="<?= (int)$row['id'] ?>">
+                                <button type="submit" name="hapus_barang" class="btn-action btn-hapus">
+                                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4h6v2"/></svg>
+                                    Hapus
+                                </button>
+                            </form>
                         </div>
                     </td>
                 </tr>
@@ -299,6 +374,7 @@ if(isset($_GET['hapus'])){
             Gunakan ini untuk barang yang perlu dicek ulang atau di-quarantine.
         </div>
         <form method="POST">
+            <?= csrf_field() ?>
             <input type="hidden" name="id" id="holdId">
             <div class="modal-footer">
                 <button type="button" id="cancelHold" class="btn-modal-cancel">Batal</button>
@@ -328,6 +404,7 @@ if(isset($_GET['hapus'])){
             ✏️ Masukkan jumlah stok baru. Nilai ini akan menggantikan stok saat ini.
         </div>
         <form method="POST">
+            <?= csrf_field() ?>
             <input type="hidden" name="id" id="editId">
             <label class="form-label">Jumlah Stok Baru</label>
             <input type="number" name="jumlah_baru" id="editInput" min="0"
@@ -366,6 +443,7 @@ if(isset($_GET['hapus'])){
             Pastikan jumlah sesuai dengan barang masuk.
         </div>
         <form method="POST">
+            <?= csrf_field() ?>
             <input type="hidden" name="id" id="stokId">
             <label class="form-label">Jumlah Stok</label>
             <input type="number" name="tambah" id="stokInput" min="1"
@@ -405,6 +483,7 @@ if(isset($_GET['hapus'])){
         </div>
         <p class="stok-info">Stok tersedia: <strong id="stokTersedia"></strong></p>
         <form method="POST">
+            <?= csrf_field() ?>
             <input type="hidden" name="id" id="rejectId">
             <label class="form-label">Jumlah Reject</label>
             <input type="number" name="jumlah_reject" id="rejectInput" min="1"

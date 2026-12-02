@@ -1,75 +1,121 @@
 <?php
-include 'config/koneksi.php';
+require_once __DIR__ . '/includes/auth.php';
+require_login();
+require_once __DIR__ . '/config/koneksi.php';
 
-if (isset($_GET['kirim_id'])) {
-    $id = $_GET['kirim_id'];
-    $stmt = $conn->prepare("UPDATE barang_keluar SET status='kirim' WHERE id=?");
-    $stmt->bind_param("i", $id);
-    $stmt->execute();
-    header("Location: barang_keluar.php");
-    exit;
-}
+$flashMsg  = $_SESSION['flash_msg'] ?? '';
+$flashType = $_SESSION['flash_type'] ?? '';
+unset($_SESSION['flash_msg'], $_SESSION['flash_type']);
 
-if (isset($_GET['terkirim_id'])) {
-    $id = $_GET['terkirim_id'];
-    $stmt = $conn->prepare("UPDATE barang_keluar SET status='terkirim' WHERE id=?");
-    $stmt->bind_param("i", $id);
-    $stmt->execute();
-    header("Location: barang_keluar.php");
-    exit;
-}
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (!verify_csrf($_POST['csrf_token'] ?? '')) {
+        $_SESSION['flash_msg']  = 'Token keamanan tidak valid. Silakan muat ulang halaman.';
+        $_SESSION['flash_type'] = 'error';
+        header("Location: barang_keluar.php");
+        exit;
+    }
 
-$total = mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) as total FROM barang_keluar"))['total'];
-$siap = mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) as total FROM barang_keluar WHERE status='siap'"))['total'];
-$dikirim = mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) as total FROM barang_keluar WHERE status='kirim'"))['total'];
-$terkirim = mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) as total FROM barang_keluar WHERE status='terkirim'"))['total'];
-
-// PROSES INPUT BARANG KELUAR
-if (isset($_POST['kirim'])) {
-    $id_barang = $_POST['id_barang'];
-    $jumlah = $_POST['jumlah'];
-    $tujuan = $_POST['tujuan'];
-
-    // ambil data barang
-    $stmt_barang = $conn->prepare("SELECT * FROM barang WHERE id=?");
-    $stmt_barang->bind_param("i", $id_barang);
-    $stmt_barang->execute();
-    $barang = $stmt_barang->get_result()->fetch_assoc();
-
-    // VALIDASI STOK
-    if ($jumlah > $barang['jumlah']) {
-        echo "<script>alert('Stok tidak cukup!');</script>";
-    } else {
-        // kurangi stok
-        $stmt_upd = $conn->prepare("UPDATE barang SET jumlah = jumlah - ?, jumlah_baik = jumlah_baik - ? WHERE id=?");
-        $stmt_upd->bind_param("iii", $jumlah, $jumlah, $id_barang);
-        $stmt_upd->execute();
-
-        // ambil stok terbaru
-        $stmt_cek = $conn->prepare("SELECT jumlah FROM barang WHERE id=?");
-        $stmt_cek->bind_param("i", $id_barang);
-        $stmt_cek->execute();
-        $cek = $stmt_cek->get_result()->fetch_assoc();
-
-        // update status otomatis
-        $new_status = 'Available';
-        if ($cek['jumlah'] <= 0) {
-            $new_status = 'Habis';
-        } elseif ($cek['jumlah'] <= 5) {
-            $new_status = 'On Hold';
+    // Ubah status siap -> kirim
+    if (isset($_POST['kirim_id'])) {
+        $id = intval($_POST['kirim_id']);
+        if ($id > 0) {
+            $stmt = $conn->prepare("UPDATE barang_keluar SET status = 'kirim' WHERE id = ? AND status = 'siap'");
+            $stmt->bind_param("i", $id);
+            $stmt->execute();
+            $stmt->close();
+            $_SESSION['flash_msg']  = 'Status pengiriman diperbarui menjadi Dalam Pengiriman.';
+            $_SESSION['flash_type'] = 'success';
         }
-        $stmt_stat = $conn->prepare("UPDATE barang SET status=? WHERE id=?");
-        $stmt_stat->bind_param("si", $new_status, $id_barang);
-        $stmt_stat->execute();
+        header("Location: barang_keluar.php");
+        exit;
+    }
 
-        // simpan ke barang keluar
-        $stmt_insert = $conn->prepare("INSERT INTO barang_keluar (nama_barang, sku, jumlah, tujuan, status) VALUES (?, ?, ?, ?, 'siap')");
-        $stmt_insert->bind_param("ssis", $barang['nama'], $barang['sku'], $jumlah, $tujuan);
-        $stmt_insert->execute();
+    // Ubah status kirim -> terkirim
+    if (isset($_POST['terkirim_id'])) {
+        $id = intval($_POST['terkirim_id']);
+        if ($id > 0) {
+            $stmt = $conn->prepare("UPDATE barang_keluar SET status = 'terkirim' WHERE id = ? AND status = 'kirim'");
+            $stmt->bind_param("i", $id);
+            $stmt->execute();
+            if ($stmt->affected_rows === 1) {
+                $_SESSION['flash_msg']  = 'Pengiriman ditandai selesai (Terkirim).';
+                $_SESSION['flash_type'] = 'success';
+            } else {
+                $_SESSION['flash_msg']  = 'Status pengiriman tidak valid untuk diselesaikan.';
+                $_SESSION['flash_type'] = 'error';
+            }
+            $stmt->close();
+        }
+        header("Location: barang_keluar.php");
+        exit;
+    }
 
-        echo "<script>alert('Barang berhasil dikirim!');</script>";
+    // PROSES INPUT BARANG KELUAR (TRANSACTION + FOR UPDATE + PRG)
+    if (isset($_POST['kirim'])) {
+        $id_barang = intval($_POST['id_barang'] ?? 0);
+        $jumlah    = $_POST['jumlah'] ?? '';
+        $tujuan    = trim($_POST['tujuan'] ?? '');
+
+        if ($id_barang <= 0 || $jumlah === '' || !is_numeric($jumlah) || intval($jumlah) <= 0 || $tujuan === '') {
+            $_SESSION['flash_msg']  = 'Input tidak valid. Pilih barang, masukkan jumlah (> 0), dan isi tujuan.';
+            $_SESSION['flash_type'] = 'error';
+            header("Location: barang_keluar.php");
+            exit;
+        }
+
+        $jumlah = intval($jumlah);
+        $conn->begin_transaction();
+        try {
+            $stmt_barang = $conn->prepare("SELECT id, nama, sku, jumlah, jumlah_baik, status FROM barang WHERE id = ? FOR UPDATE");
+            $stmt_barang->bind_param("i", $id_barang);
+            $stmt_barang->execute();
+            $barang = $stmt_barang->get_result()->fetch_assoc();
+            $stmt_barang->close();
+
+            if (!$barang) {
+                throw new RuntimeException('Barang tidak ditemukan di inventaris.');
+            }
+            if ($barang['status'] !== 'Available') {
+                throw new RuntimeException('Barang tidak dalam status Available (status saat ini: ' . $barang['status'] . ').');
+            }
+            if ($jumlah > (int)$barang['jumlah']) {
+                throw new RuntimeException('Stok tidak mencukupi! Stok tersedia: ' . (int)$barang['jumlah'] . ' unit.');
+            }
+
+            $sisa       = (int)$barang['jumlah'] - $jumlah;
+            $sisa_baik  = max(0, (int)$barang['jumlah_baik'] - $jumlah);
+            $new_status = resolve_db_stock_status($sisa, 'Available');
+
+            $stmt_upd = $conn->prepare("UPDATE barang SET jumlah = ?, jumlah_baik = ?, status = ? WHERE id = ?");
+            $stmt_upd->bind_param("iisi", $sisa, $sisa_baik, $new_status, $id_barang);
+            $stmt_upd->execute();
+            $stmt_upd->close();
+
+            $sku = $barang['sku'] ?? '';
+            $stmt_insert = $conn->prepare("INSERT INTO barang_keluar (nama_barang, sku, jumlah, tujuan, status) VALUES (?, ?, ?, ?, 'siap')");
+            $stmt_insert->bind_param("ssis", $barang['nama'], $sku, $jumlah, $tujuan);
+            $stmt_insert->execute();
+            $stmt_insert->close();
+
+            $conn->commit();
+            $_SESSION['flash_msg']  = "Barang keluar berhasil dicatat ($jumlah unit {$barang['nama']} ke $tujuan).";
+            $_SESSION['flash_type'] = 'success';
+        } catch (Throwable $ex) {
+            $conn->rollback();
+            error_log('[barang_keluar kirim] ' . $ex->getMessage());
+            $_SESSION['flash_msg']  = $ex->getMessage();
+            $_SESSION['flash_type'] = 'error';
+        }
+
+        header("Location: barang_keluar.php");
+        exit;
     }
 }
+
+$total    = (int)(mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) as total FROM barang_keluar"))['total'] ?? 0);
+$siap     = (int)(mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) as total FROM barang_keluar WHERE status='siap'"))['total'] ?? 0);
+$dikirim  = (int)(mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) as total FROM barang_keluar WHERE status='kirim'"))['total'] ?? 0);
+$terkirim = (int)(mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) as total FROM barang_keluar WHERE status='terkirim'"))['total'] ?? 0);
 
 $query = mysqli_query($conn, "SELECT * FROM barang_keluar ORDER BY id DESC");
 $jumlah_data = mysqli_num_rows($query);
@@ -119,6 +165,12 @@ $jumlah_data = mysqli_num_rows($query);
 </div>
             </div>
             
+
+            <?php if ($flashMsg): ?>
+            <div style="margin-bottom:16px;padding:12px 16px;border-radius:10px;font-size:13.5px;font-weight:500;<?= $flashType === 'error' ? 'background:#fef2f2;border:1px solid #fecaca;color:#991b1b;' : 'background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;' ?>">
+                <?= e($flashMsg) ?>
+            </div>
+            <?php endif; ?>
 
             <!-- STAT CARDS -->
             <div class="stat-grid">
@@ -196,12 +248,12 @@ $jumlah_data = mysqli_num_rows($query);
         </thead>
         <tbody id="tableBody">
             <?php $no=1; while($row = mysqli_fetch_assoc($query)): ?>
-            <tr data-status="<?= $row['status'] ?>">
+            <tr data-status="<?= e($row['status']) ?>">
                 <td><?= $no++ ?></td>
-                <td><?= $row['nama_barang'] ?></td>
-                <td><?= $row['sku'] ?></td>
-                <td><?= $row['tujuan'] ?></td>
-                <td><?= $row['jumlah'] ?></td>
+                <td><?= e($row['nama_barang']) ?></td>
+                <td><?= e($row['sku'] ?: '-') ?></td>
+                <td><?= e($row['tujuan']) ?></td>
+                <td><?= (int)$row['jumlah'] ?></td>
 
                 <!-- STATUS BADGE -->
                 <td>
@@ -217,12 +269,16 @@ $jumlah_data = mysqli_num_rows($query);
                 <!-- AKSI -->
                 <td>
                     <?php if ($row['status'] == 'siap'): ?>
-                        <a href="surat_jalan.php?id=<?= $row['id'] ?>" class="btn-sm" style="background:#2563eb;color:white;border-color:#2563eb;" target="_blank">
+                        <a href="surat_jalan.php?id=<?= (int)$row['id'] ?>" class="btn-sm" style="background:#2563eb;color:white;border-color:#2563eb;" target="_blank">
                             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
                             Cetak Surat Jalan
                         </a>
                     <?php elseif ($row['status'] == 'kirim'): ?>
-                        <a href="?terkirim_id=<?= $row['id'] ?>" class="btn-sm">✔ Selesai</a>
+                        <form method="POST" style="display:inline;" onsubmit="return confirm('Tandai pengiriman ini sudah terkirim?')">
+                            <?= csrf_field() ?>
+                            <input type="hidden" name="terkirim_id" value="<?= (int)$row['id'] ?>">
+                            <button type="submit" class="btn-sm" style="cursor:pointer;">✔ Selesai</button>
+                        </form>
                     <?php else: ?>
                         <span style="color:#94a3b8;font-size:13px;">—</span>
                     <?php endif; ?>
@@ -299,15 +355,16 @@ function filterTab(btn, status) {
         <button onclick="closeModal()" style="width:32px;height:32px;border-radius:8px;border:1.5px solid #e2e8f0;background:white;cursor:pointer;display:flex;align-items:center;justify-content:center;color:#64748b;font-size:18px;">&times;</button>
     </div>
     <form method="POST" style="padding:22px 24px;">
+      <?= csrf_field() ?>
       <div style="margin-bottom:16px;">
         <label style="display:block;margin-bottom:7px;font-size:12.5px;font-weight:600;color:#475569;">Pilih Barang</label>
         <select name="id_barang" required style="width:100%;padding:10px 14px;border:1.5px solid #e2e8f0;border-radius:8px;font-family:'DM Sans',sans-serif;font-size:13.5px;color:#0f172a;outline:none;">
           <option value="">-- Pilih Barang --</option>
           <?php
-            $barang_list = mysqli_query($conn, "SELECT * FROM barang WHERE status='Available' ORDER BY nama ASC");
+            $barang_list = mysqli_query($conn, "SELECT id, nama, jumlah FROM barang WHERE status='Available' AND jumlah > 0 ORDER BY nama ASC");
             while($b = mysqli_fetch_assoc($barang_list)):
           ?>
-          <option value="<?= $b['id'] ?>"><?= $b['nama'] ?> (Stok: <?= $b['jumlah'] ?>)</option>
+          <option value="<?= (int)$b['id'] ?>"><?= e($b['nama']) ?> (Stok: <?= (int)$b['jumlah'] ?>)</option>
           <?php endwhile; ?>
         </select>
       </div>

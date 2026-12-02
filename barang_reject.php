@@ -1,10 +1,11 @@
 <?php
-session_start();
-include __DIR__ . '/config/koneksi.php';
+require_once __DIR__ . '/includes/auth.php';
+require_login();
+require_once __DIR__ . '/config/koneksi.php';
 
-$total_reject    = $conn->query("SELECT SUM(jumlah) as t FROM barang_reject")->fetch_assoc()['t'] ?? 0;
-$dari_masuk      = $conn->query("SELECT SUM(jumlah) as t FROM barang_reject WHERE sumber='barang_masuk'")->fetch_assoc()['t'] ?? 0;
-$dari_inventaris = $conn->query("SELECT SUM(jumlah) as t FROM barang_reject WHERE sumber='inventaris'")->fetch_assoc()['t'] ?? 0;
+$total_reject    = (int)($conn->query("SELECT COALESCE(SUM(jumlah), 0) as t FROM barang_reject")->fetch_assoc()['t'] ?? 0);
+$dari_masuk      = (int)($conn->query("SELECT COALESCE(SUM(jumlah), 0) as t FROM barang_reject WHERE sumber='barang_masuk'")->fetch_assoc()['t'] ?? 0);
+$dari_inventaris = (int)($conn->query("SELECT COALESCE(SUM(jumlah), 0) as t FROM barang_reject WHERE sumber='inventaris'")->fetch_assoc()['t'] ?? 0);
 ?>
 <!DOCTYPE html>
 <html lang="id">

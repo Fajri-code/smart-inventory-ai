@@ -1,4 +1,9 @@
 <?php
+if (basename($_SERVER['PHP_SELF'] ?? '') === 'notif.php') {
+    require_once __DIR__ . '/includes/auth.php';
+    require_login();
+    require_once __DIR__ . '/config/koneksi.php';
+}
 // Ambil barang dengan stok menipis (≤ 5)
 $notif_stok = $conn->query("SELECT nama, jumlah FROM barang WHERE jumlah <= 5 AND jumlah > 0 ORDER BY jumlah ASC LIMIT 5");
 $notif_habis = $conn->query("SELECT COUNT(*) as t FROM barang WHERE jumlah <= 0")->fetch_assoc()['t'];

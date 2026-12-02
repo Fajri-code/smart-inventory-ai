@@ -1,114 +1,212 @@
 <?php
-include 'config/koneksi.php';
+require_once __DIR__ . '/includes/auth.php';
+require_login();
+require_once __DIR__ . '/config/koneksi.php';
 
-if(isset($_GET['id']) && isset($_GET['status'])) {
+$flashMsg  = $_SESSION['flash_msg'] ?? '';
+$flashType = $_SESSION['flash_type'] ?? '';
+unset($_SESSION['flash_msg'], $_SESSION['flash_type']);
 
-    $id     = mysqli_real_escape_string($conn, $_GET['id']);
-    $status = $_GET['status'];
-
-    if(!in_array($status, ['disetujui','ditolak'])) {
-        header("Location: barang_masuk.php"); exit;
-    }
-
-    // Ambil data dulu sebelum update
-    $ambil = mysqli_query($conn, "SELECT * FROM barang_masuk WHERE no_penerimaan='$id'");
-    $data  = mysqli_fetch_assoc($ambil);
-
-    if(!$data) { die("[DEBUG] Data tidak ditemukan. ID: " . htmlspecialchars($id)); }
-
-    // Cegah double approve
-    if($data['status'] !== 'menunggu') {
-        echo "<script>alert('Data ini sudah diproses sebelumnya!'); window.location.href='barang_masuk.php';</script>";
+// ================= PROSES APPROVE / REJECT (POST + CSRF + TRANSACTION) =================
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['aksi_status'])) {
+    if (!verify_csrf($_POST['csrf_token'] ?? '')) {
+        $_SESSION['flash_msg']  = 'Token keamanan tidak valid. Silakan muat ulang halaman.';
+        $_SESSION['flash_type'] = 'error';
+        header("Location: barang_masuk.php");
         exit;
     }
 
-    // Update status barang_masuk
-    $upd = mysqli_query($conn, "UPDATE barang_masuk SET status='$status' WHERE no_penerimaan='$id'");
-    if(!$upd) { die("[DEBUG] Gagal update status: " . mysqli_error($conn)); }
+    $id     = trim($_POST['no_penerimaan'] ?? '');
+    $status = $_POST['status'] ?? '';
 
-    if($status === 'disetujui') {
-        $nama         = mysqli_real_escape_string($conn, $data['nama_barang']);
-        $sku          = mysqli_real_escape_string($conn, $data['sku']);
-        $jumlah       = (int)$data['jumlah'];
-        $reject       = (int)$data['jumlah_reject'];
-        $jumlah_bagus = max(0, $jumlah - $reject);
+    if ($id === '' || !in_array($status, ['disetujui', 'ditolak'], true)) {
+        $_SESSION['flash_msg']  = 'Permintaan status tidak valid.';
+        $_SESSION['flash_type'] = 'error';
+        header("Location: barang_masuk.php");
+        exit;
+    }
 
-        $sku_val = ($sku !== '') ? "'$sku'" : 'NULL';
-        $lokasi  = mysqli_real_escape_string($conn, $data['lokasi'] ?? '');
-        
-        // Cek apakah barang sudah ada di inventaris (berdasarkan SKU, atau nama jika SKU kosong)
-        if ($sku !== '') {
-            $cek_barang = mysqli_query($conn, "SELECT id, jumlah FROM barang WHERE sku='$sku'");
+    $conn->begin_transaction();
+    try {
+        $stmt_get = $conn->prepare("SELECT * FROM barang_masuk WHERE no_penerimaan = ? FOR UPDATE");
+        $stmt_get->bind_param("s", $id);
+        $stmt_get->execute();
+        $data = $stmt_get->get_result()->fetch_assoc();
+        $stmt_get->close();
+
+        if (!$data) {
+            throw new RuntimeException('Data penerimaan tidak ditemukan.');
+        }
+
+        if ($data['status'] !== 'menunggu') {
+            $conn->rollback();
+            $_SESSION['flash_msg']  = 'Transaksi ini sudah diproses sebelumnya dan tidak dapat diproses ulang.';
+            $_SESSION['flash_type'] = 'error';
+            header("Location: barang_masuk.php");
+            exit;
+        }
+
+        $stmt_upd = $conn->prepare("UPDATE barang_masuk SET status = ? WHERE no_penerimaan = ? AND status = 'menunggu'");
+        $stmt_upd->bind_param("ss", $status, $id);
+        $stmt_upd->execute();
+        $affected = $stmt_upd->affected_rows;
+        $stmt_upd->close();
+
+        if ($affected !== 1) {
+            throw new RuntimeException('Status penerimaan gagal diperbarui atau sudah diproses.');
+        }
+
+        $nama     = (string)$data['nama_barang'];
+        $sku      = trim((string)($data['sku'] ?? ''));
+        $skuParam = ($sku !== '') ? $sku : null;
+        $jumlah   = (int)$data['jumlah'];
+        $reject   = max(0, (int)$data['jumlah_reject']);
+
+        if ($status === 'disetujui') {
+            if ($reject > $jumlah) {
+                throw new RuntimeException('Jumlah barang reject melebihi jumlah penerimaan.');
+            }
+            $jumlah_bagus = $jumlah - $reject;
+            $lokasi       = trim((string)($data['lokasi'] ?? ''));
+
+            if ($sku !== '') {
+                $stmt_cek = $conn->prepare("SELECT id, jumlah, jumlah_baik, status FROM barang WHERE sku = ? LIMIT 1 FOR UPDATE");
+                $stmt_cek->bind_param("s", $sku);
+            } else {
+                $stmt_cek = $conn->prepare("SELECT id, jumlah, jumlah_baik, status FROM barang WHERE nama = ? LIMIT 1 FOR UPDATE");
+                $stmt_cek->bind_param("s", $nama);
+            }
+            $stmt_cek->execute();
+            $row_barang = $stmt_cek->get_result()->fetch_assoc();
+            $stmt_cek->close();
+
+            if ($row_barang) {
+                $id_barang  = (int)$row_barang['id'];
+                $new_jumlah = (int)$row_barang['jumlah'] + $jumlah_bagus;
+                $new_baik   = (int)$row_barang['jumlah_baik'] + $jumlah_bagus;
+                $new_status = resolve_db_stock_status($new_jumlah, $row_barang['status'] === 'On Hold' ? 'On Hold' : 'Available');
+
+                $stmt_b = $conn->prepare("UPDATE barang SET jumlah = ?, jumlah_baik = ?, status = ? WHERE id = ?");
+                $stmt_b->bind_param("iisi", $new_jumlah, $new_baik, $new_status, $id_barang);
+                $stmt_b->execute();
+                $stmt_b->close();
+            } else {
+                $status_awal = resolve_db_stock_status($jumlah_bagus, 'Available');
+                $zero = 0;
+                $stmt_b = $conn->prepare("INSERT INTO barang (nama, sku, jumlah, jumlah_baik, jumlah_reject, status, lokasi) VALUES (?, ?, ?, ?, ?, ?, ?)");
+                $stmt_b->bind_param("ssiiiss", $nama, $skuParam, $jumlah_bagus, $jumlah_bagus, $zero, $status_awal, $lokasi);
+                $stmt_b->execute();
+                $stmt_b->close();
+            }
+
+            if ($reject > 0) {
+                $sumber = 'barang_masuk';
+                $alasan = 'Reject saat penerimaan (' . $id . ')';
+                $stmt_r = $conn->prepare("INSERT INTO barang_reject (nama_barang, sku, jumlah, sumber, alasan) VALUES (?, ?, ?, ?, ?)");
+                $stmt_r->bind_param("ssiss", $nama, $skuParam, $reject, $sumber, $alasan);
+                $stmt_r->execute();
+                $stmt_r->close();
+            }
+
+            $_SESSION['flash_msg']  = "Penerimaan $id disetujui. $jumlah_bagus unit masuk inventaris" . ($reject > 0 ? " dan $reject unit dicatat sebagai reject." : ".");
+            $_SESSION['flash_type'] = 'success';
         } else {
-            $cek_barang = mysqli_query($conn, "SELECT id, jumlah FROM barang WHERE nama='$nama'");
+            $sumber = 'barang_masuk';
+            $alasan = 'Pengiriman ditolak (' . $id . ')';
+            $stmt_r = $conn->prepare("INSERT INTO barang_reject (nama_barang, sku, jumlah, sumber, alasan) VALUES (?, ?, ?, ?, ?)");
+            $stmt_r->bind_param("ssiss", $nama, $skuParam, $jumlah, $sumber, $alasan);
+            $stmt_r->execute();
+            $stmt_r->close();
+
+            $_SESSION['flash_msg']  = "Penerimaan $id ditolak dan dicatat ke laporan reject.";
+            $_SESSION['flash_type'] = 'success';
         }
 
-        if (mysqli_num_rows($cek_barang) > 0) {
-            $row_barang = mysqli_fetch_assoc($cek_barang);
-            $id_barang = $row_barang['id'];
-            $new_jumlah = $row_barang['jumlah'] + $jumlah_bagus;
-            $new_status = $new_jumlah <= 0 ? 'Habis' : ($new_jumlah <= 5 ? 'On Hold' : 'Available');
-            
-            $q = mysqli_query($conn, "UPDATE barang SET jumlah = $new_jumlah, jumlah_baik = jumlah_baik + $jumlah_bagus, jumlah_reject = jumlah_reject + $reject, status = '$new_status' WHERE id = $id_barang");
-        } else {
-            $status_awal = $jumlah_bagus <= 0 ? 'Habis' : ($jumlah_bagus <= 5 ? 'On Hold' : 'Available');
-            $q = mysqli_query($conn, "
-                INSERT INTO barang (nama, sku, jumlah, jumlah_baik, jumlah_reject, status, lokasi)
-                VALUES ('$nama', $sku_val, $jumlah_bagus, $jumlah_bagus, $reject, '$status_awal', '$lokasi')
-            ");
-        }
-
-        if($reject > 0) {
-            $conn->query("INSERT INTO barang_reject (nama_barang, sku, jumlah, sumber, alasan) VALUES ('$nama', $sku_val, $reject, 'barang_masuk', 'Reject saat penerimaan')");
-        }
-        if(!$q) { die("[DEBUG] Gagal simpan ke inventaris: " . mysqli_error($conn)); }
-
-    } elseif($status === 'ditolak') {
-        $nama    = mysqli_real_escape_string($conn, $data['nama_barang']);
-        $sku     = mysqli_real_escape_string($conn, $data['sku']);
-        $jumlah  = (int)$data['jumlah'];
-        $sku_val = ($sku !== '') ? "'$sku'" : 'NULL';
-        // Seluruh barang dicatat ke reject, tidak ada yang masuk inventaris
-        $conn->query("INSERT INTO barang_reject (nama_barang, sku, jumlah, sumber, alasan) VALUES ('$nama', $sku_val, $jumlah, 'barang_masuk', 'Pengiriman ditolak')");
+        $conn->commit();
+    } catch (Throwable $ex) {
+        $conn->rollback();
+        error_log('[barang_masuk approval] ' . $ex->getMessage());
+        $_SESSION['flash_msg']  = 'Gagal memproses transaksi penerimaan: ' . $ex->getMessage();
+        $_SESSION['flash_type'] = 'error';
     }
 
     header("Location: barang_masuk.php");
     exit;
 }
 
-$total        = mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) as total FROM barang_masuk"))['total'];
-$menunggu     = mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) as total FROM barang_masuk WHERE status='menunggu'"))['total'];
-$disetujui    = mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) as total FROM barang_masuk WHERE status='disetujui'"))['total'];
-$ditolak      = mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) as total FROM barang_masuk WHERE status='ditolak'"))['total'];
-$reject_total = mysqli_fetch_assoc(mysqli_query($conn, "SELECT SUM(jumlah_reject) as total FROM barang_masuk"))['total'];
+// ================= PROSES INPUT BARANG MASUK (AJAX POST + CSRF) =================
+if ($_SERVER["REQUEST_METHOD"] === "POST" && !isset($_POST['aksi_status'])) {
+    if (!verify_csrf($_POST['csrf_token'] ?? '')) {
+        echo "Token keamanan tidak valid. Silakan muat ulang halaman.";
+        exit;
+    }
 
-if ($_SERVER["REQUEST_METHOD"] == "POST") {
-    $no        = $_POST['no_penerimaan'];
-    $nama      = $_POST['nama_barang'];
-    $sku       = $_POST['sku'];
-    $supplier  = $_POST['supplier'];
-    $jumlah    = $_POST['jumlah'];
-    $reject    = $_POST['jumlah_reject'];
-    $tanggal   = $_POST['tanggal_terima'];
-    $inspector = $_POST['inspector'];
+    $no        = trim($_POST['no_penerimaan'] ?? '');
+    $nama      = trim($_POST['nama_barang'] ?? '');
+    $sku       = trim($_POST['sku'] ?? '');
+    $supplier  = trim($_POST['supplier'] ?? '');
+    $jumlah    = $_POST['jumlah'] ?? '';
+    $reject    = $_POST['jumlah_reject'] ?? 0;
+    $tanggal   = trim($_POST['tanggal_terima'] ?? '');
+    $inspector = trim($_POST['inspector'] ?? '');
+    $lokasi    = trim($_POST['lokasi'] ?? '');
+    $catatan   = trim($_POST['catatan'] ?? '');
     $status    = "menunggu";
-    $catatan   = $_POST['catatan'];
 
-    $stmt = $conn->prepare("INSERT INTO barang_masuk 
-(no_penerimaan, nama_barang, sku, supplier, jumlah, jumlah_reject, tanggal_terima, inspector, status, catatan, lokasi)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    if ($no === '' || $nama === '' || $tanggal === '') {
+        echo "Nomor penerimaan, nama barang, dan tanggal terima wajib diisi.";
+        exit;
+    }
+    if (!is_numeric($jumlah) || (int)$jumlah <= 0) {
+        echo "Jumlah barang harus lebih dari 0.";
+        exit;
+    }
+    if (!is_numeric($reject) || (int)$reject < 0) {
+        echo "Jumlah reject tidak boleh negatif.";
+        exit;
+    }
 
-    if(!$stmt){ die("Prepare gagal: " . $conn->error); }
+    $jumlahInt = (int)$jumlah;
+    $rejectInt = (int)$reject;
 
-    $lokasi    = $_POST['lokasi'] ?? '';
-    $stmt->bind_param("ssssiiissss", $no, $nama, $sku, $supplier, $jumlah, $reject, $tanggal, $inspector, $status, $catatan, $lokasi);
+    if ($rejectInt > $jumlahInt) {
+        echo "Jumlah reject tidak boleh melebihi jumlah penerimaan.";
+        exit;
+    }
+
+    $cekNo = $conn->prepare("SELECT no_penerimaan FROM barang_masuk WHERE no_penerimaan = ? LIMIT 1");
+    $cekNo->bind_param("s", $no);
+    $cekNo->execute();
+    if ($cekNo->get_result()->num_rows > 0) {
+        $cekNo->close();
+        echo "Nomor penerimaan sudah digunakan.";
+        exit;
+    }
+    $cekNo->close();
+
+    $stmt = $conn->prepare("INSERT INTO barang_masuk (no_penerimaan, nama_barang, sku, supplier, jumlah, jumlah_reject, tanggal_terima, inspector, status, catatan, lokasi) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    if (!$stmt) {
+        error_log('[barang_masuk insert prepare] ' . $conn->error);
+        echo "Terjadi kesalahan sistem saat menyimpan data.";
+        exit;
+    }
+
+    $stmt->bind_param("ssssiisssss", $no, $nama, $sku, $supplier, $jumlahInt, $rejectInt, $tanggal, $inspector, $status, $catatan, $lokasi);
     if ($stmt->execute()) {
         echo "success";
     } else {
-        echo "error: " . $stmt->error;
+        error_log('[barang_masuk insert exec] ' . $stmt->error);
+        echo "Gagal menyimpan data penerimaan.";
     }
+    $stmt->close();
     exit;
 }
+
+$total        = (int)(mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) as total FROM barang_masuk"))['total'] ?? 0);
+$menunggu     = (int)(mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) as total FROM barang_masuk WHERE status='menunggu'"))['total'] ?? 0);
+$disetujui    = (int)(mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) as total FROM barang_masuk WHERE status='disetujui'"))['total'] ?? 0);
+$ditolak      = (int)(mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) as total FROM barang_masuk WHERE status='ditolak'"))['total'] ?? 0);
+$reject_total = (int)(mysqli_fetch_assoc(mysqli_query($conn, "SELECT COALESCE(SUM(jumlah_reject), 0) as total FROM barang_masuk"))['total'] ?? 0);
 ?>
 <!DOCTYPE html>
 <html lang="id">
@@ -148,6 +246,12 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
                     </button>
                 </div>
             </div>
+
+            <?php if ($flashMsg): ?>
+            <div style="margin-bottom:16px;padding:12px 16px;border-radius:10px;font-size:13.5px;font-weight:500;<?= $flashType === 'error' ? 'background:#fef2f2;border:1px solid #fecaca;color:#991b1b;' : 'background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;' ?>">
+                <?= e($flashMsg) ?>
+            </div>
+            <?php endif; ?>
 
             <!-- Stat Cards -->
             <div class="stat-grid">
@@ -224,10 +328,21 @@ while($row = mysqli_fetch_assoc($result)) {
     }
 
     if($row['status'] == 'menunggu') {
-        $id_row = urlencode($row['no_penerimaan']);
+        $id_row = e($row['no_penerimaan']);
+        $csrf = csrf_field();
         $aksi = '<div class="action-btns">
-                    <a href="barang_masuk.php?id=' . $id_row . '&status=disetujui" class="btn-approve">✓ Approve</a>
-                    <a href="barang_masuk.php?id=' . $id_row . '&status=ditolak" class="btn-reject">✗ Reject</a>
+                    <form method="POST" style="display:inline;" onsubmit="return confirm(\'Setujui penerimaan ini dan masukkan ke inventaris?\')">
+                        ' . $csrf . '
+                        <input type="hidden" name="no_penerimaan" value="' . $id_row . '">
+                        <input type="hidden" name="status" value="disetujui">
+                        <button type="submit" name="aksi_status" class="btn-approve" style="border:none;cursor:pointer;">✓ Approve</button>
+                    </form>
+                    <form method="POST" style="display:inline;" onsubmit="return confirm(\'Tolak penerimaan ini? Semua barang akan dicatat sebagai reject.\')">
+                        ' . $csrf . '
+                        <input type="hidden" name="no_penerimaan" value="' . $id_row . '">
+                        <input type="hidden" name="status" value="ditolak">
+                        <button type="submit" name="aksi_status" class="btn-reject" style="border:none;cursor:pointer;">✗ Reject</button>
+                    </form>
                  </div>';
     } else {
         $aksi = '<span style="color:#94a3b8;font-size:13px;">—</span>';
@@ -292,6 +407,7 @@ while($row = mysqli_fetch_assoc($result)) {
         if (!nama || !jumlah) { alert('Nama Barang dan Jumlah wajib diisi!'); return; }
 
         const data = new FormData();
+        data.append("csrf_token",    <?= json_encode(csrf_token()) ?>);
         data.append("no_penerimaan", document.getElementById('noPenerimaan').value);
         data.append("nama_barang",   nama);
         data.append("sku",           document.getElementById('sku').value);

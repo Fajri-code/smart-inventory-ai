@@ -1,43 +1,75 @@
 <?php
-session_start();
-include __DIR__ . '/config/koneksi.php';
+require_once __DIR__ . '/includes/auth.php';
+require_once __DIR__ . '/config/koneksi.php';
+
+if (!empty($_SESSION['login']) && $_SESSION['login'] === true) {
+    header("Location: index.php");
+    exit;
+}
 
 $error = '';
 
-if(isset($_POST['login'])){
-    $u = $_POST['username'];
-    $p = $_POST['password'];
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['login'])) {
+    if (!verify_csrf($_POST['csrf_token'] ?? '')) {
+        $error = "Sesi formulir tidak valid. Silakan muat ulang halaman dan coba lagi.";
+    } else {
+        $u = trim($_POST['username'] ?? '');
+        $p = $_POST['password'] ?? '';
 
-    // Keamanan: Gunakan Prepared Statement untuk mencegah SQL Injection
-    $stmt = $conn->prepare("SELECT id, username, password FROM user WHERE username = ?");
-    $stmt->bind_param("s", $u);
-    $stmt->execute();
-    $result = $stmt->get_result();
-
-    if($result->num_rows > 0){
-        $user = $result->fetch_assoc();
-        
-        // Auto-migrate: Jika password di DB masih plaintext (dari versi lama)
-        if ($user['password'] === $p) {
-            $hashed = password_hash($p, PASSWORD_DEFAULT);
-            $upd = $conn->prepare("UPDATE user SET password = ? WHERE id = ?");
-            $upd->bind_param("si", $hashed, $user['id']);
-            $upd->execute();
-            
-            $_SESSION['login'] = true;
-            header("Location: index.php");
-            exit;
-        } 
-        // Keamanan: Verifikasi password yang sudah di-hash
-        else if (password_verify($p, $user['password'])) {
-            $_SESSION['login'] = true;
-            header("Location: index.php");
-            exit;
+        if ($u === '' || $p === '') {
+            $error = "Username dan password wajib diisi.";
         } else {
+            // Keamanan: Gunakan Prepared Statement untuk mencegah SQL Injection
+            $stmt = $conn->prepare("SELECT id, username, password, role FROM user WHERE username = ?");
+            if ($stmt) {
+                $stmt->bind_param("s", $u);
+                $stmt->execute();
+                $result = $stmt->get_result();
+
+                if ($result && $result->num_rows > 0) {
+                    $user = $result->fetch_assoc();
+                    $authenticated = false;
+
+                    // Verifikasi password yang sudah di-hash (atau auto-migrate jika masih plaintext dari versi lama)
+                    if (password_verify($p, $user['password'])) {
+                        $authenticated = true;
+                        if (password_needs_rehash($user['password'], PASSWORD_DEFAULT)) {
+                            $rehash = password_hash($p, PASSWORD_DEFAULT);
+                            $upd = $conn->prepare("UPDATE user SET password = ? WHERE id = ?");
+                            if ($upd) {
+                                $upd->bind_param("si", $rehash, $user['id']);
+                                $upd->execute();
+                                $upd->close();
+                            }
+                        }
+                    } elseif (hash_equals((string)$user['password'], (string)$p)) {
+                        $hashed = password_hash($p, PASSWORD_DEFAULT);
+                        $upd = $conn->prepare("UPDATE user SET password = ? WHERE id = ?");
+                        if ($upd) {
+                            $upd->bind_param("si", $hashed, $user['id']);
+                            $upd->execute();
+                            $upd->close();
+                        }
+                        $authenticated = true;
+                    }
+
+                    if ($authenticated) {
+                        session_regenerate_id(true);
+                        $_SESSION['login']    = true;
+                        $_SESSION['user_id']  = (int)$user['id'];
+                        $_SESSION['username'] = $user['username'];
+                        $_SESSION['role']     = !empty($user['role']) ? $user['role'] : 'admin';
+                        // Regenerate CSRF token setelah login
+                        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+
+                        header("Location: index.php");
+                        exit;
+                    }
+                }
+                $stmt->close();
+            }
             $error = "Username atau password salah.";
         }
-    } else {
-        $error = "Username atau password salah.";
     }
 }
 ?>
@@ -369,6 +401,7 @@ if(isset($_POST['login'])){
             <?php endif; ?>
 
             <form method="POST">
+                <?= csrf_field() ?>
                 <div class="form-group">
                     <label class="form-label">Username</label>
                     <div class="input-wrap">

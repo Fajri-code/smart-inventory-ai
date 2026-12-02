@@ -1,10 +1,7 @@
 <?php
-session_start();
-if(!isset($_SESSION['login'])){
-    header("Location: login.php");
-    exit;
-}
-include __DIR__ . '/config/koneksi.php';
+require_once __DIR__ . '/includes/auth.php';
+require_login();
+require_once __DIR__ . '/config/koneksi.php';
 $stok_min   = $conn->query("SELECT nama, jumlah FROM barang WHERE jumlah <= 5") ?? null;
 $qc_reject  = $conn->query("SELECT nama_barang FROM barang_masuk WHERE status='ditolak'") ?? null;
 $siap_kirim = $conn->query("SELECT nama_barang, tujuan FROM barang_keluar WHERE status='siap'") ?? null;
@@ -232,44 +229,38 @@ usort($ai_saran, function($a,$b){ $r=["Tinggi"=>3,"Sedang"=>2,"Rendah"=>1]; retu
         </div>
 
         <div class="bottom-row">
-  </div>
-    <div class="panel ai-panel">
-        <div class="panel-header">
-            <h3>
-                <span class="ai-spark">⚡</span>
-                Saran Otomasi AI
-            </h3>
-            <span class="badge-new"><?= count($ai_saran) ?> baru</span>
-        </div>
-
-        <div class="suggestion-list">
-
-        <?php if(count($ai_saran) > 0): ?>
-            <?php foreach($ai_saran as $s): ?>
-            <div class="suggestion-row">
-                <div class="sug-left">
-                    <div class="sug-icon <?= $s['warna'] ?>">
-                        <?= $s['icon'] ?>
-                    </div>
-                    <div class="sug-text">
-                        <strong><?= $s['pesan'] ?></strong>
-                        <span><?= $s['detail'] ?></span>
-                    </div>
+            <div class="panel ai-panel">
+                <div class="panel-header">
+                    <h3>
+                        <span class="ai-spark">⚡</span>
+                        Saran Otomasi AI
+                    </h3>
+                    <span class="badge-new"><?= count($ai_saran) ?> baru</span>
                 </div>
-                <span class="priority <?= strtolower($s['prioritas']) ?>">
-                    <?= $s['prioritas'] ?>
-                </span>
+
+                <div class="suggestion-list">
+                <?php if(count($ai_saran) > 0): ?>
+                    <?php foreach($ai_saran as $s): ?>
+                    <div class="suggestion-row">
+                        <div class="sug-left">
+                            <div class="sug-icon <?= e($s['warna']) ?>">
+                                <?= e($s['icon']) ?>
+                            </div>
+                            <div class="sug-text">
+                                <strong><?= e($s['pesan']) ?></strong>
+                                <span><?= e($s['detail']) ?></span>
+                            </div>
+                        </div>
+                        <span class="priority <?= strtolower(e($s['prioritas'])) ?>">
+                            <?= e($s['prioritas']) ?>
+                        </span>
+                    </div>
+                    <?php endforeach; ?>
+                <?php else: ?>
+                    <p style="padding:10px;">✅ Tidak ada saran saat ini</p>
+                <?php endif; ?>
+                </div>
             </div>
-            <?php endforeach; ?>
-        <?php else: ?>
-            <p style="padding:10px;">✅ Tidak ada saran saat ini</p>
-        <?php endif; ?>
-
-        </div>
-    </div>
-
-</div>
-
         </div><!-- end bottom-row -->
 
     </div><!-- end content -->
@@ -291,6 +282,12 @@ const input    = document.getElementById('globalSearch');
 const dropdown = document.getElementById('searchDropdown');
 let debounce;
 
+function escapeHtml(str) {
+    return String(str ?? '').replace(/[&<>"']/g, function(m) {
+        return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[m];
+    });
+}
+
 input.addEventListener('input', function() {
     clearTimeout(debounce);
     const q = this.value.trim();
@@ -300,8 +297,8 @@ input.addEventListener('input', function() {
         fetch('search.php?q=' + encodeURIComponent(q))
         .then(r => r.json())
         .then(data => {
-            if(!data.length) {
-                dropdown.innerHTML = '<div class="sd-empty">Tidak ada hasil untuk "' + q + '"</div>';
+            if(!Array.isArray(data) || !data.length) {
+                dropdown.innerHTML = '<div class="sd-empty">Tidak ada hasil untuk "' + escapeHtml(q) + '"</div>';
                 dropdown.style.display = 'block';
                 return;
             }
@@ -310,15 +307,17 @@ input.addEventListener('input', function() {
             let lastType = '';
             data.forEach(item => {
                 if(item.type !== lastType) {
-                    html += '<div class="sd-section">' + (sections[item.type] || item.type) + '</div>';
+                    html += '<div class="sd-section">' + escapeHtml(sections[item.type] || item.type) + '</div>';
                     lastType = item.type;
                 }
-                const badge = item.badge ? '<span class="sd-badge ' + item.badge.toLowerCase() + '">' + item.badge + '</span>' : '';
-                html += '<a href="' + item.url + '" class="sd-item">' +
-                    '<div class="sd-icon ' + item.type + '">' + (icons[item.type] || '📋') + '</div>' +
+                const badgeText = escapeHtml(item.badge);
+                const badgeClass = String(item.badge || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+                const badge = item.badge ? '<span class="sd-badge ' + badgeClass + '">' + badgeText + '</span>' : '';
+                html += '<a href="' + escapeHtml(item.url) + '" class="sd-item">' +
+                    '<div class="sd-icon ' + escapeHtml(item.type) + '">' + (icons[item.type] || '📋') + '</div>' +
                     '<div class="sd-info">' +
-                        '<div class="sd-label">' + item.label + '</div>' +
-                        '<div class="sd-sub">' + item.sub + '</div>' +
+                        '<div class="sd-label">' + escapeHtml(item.label) + '</div>' +
+                        '<div class="sd-sub">' + escapeHtml(item.sub) + '</div>' +
                     '</div>' +
                     badge +
                 '</a>';

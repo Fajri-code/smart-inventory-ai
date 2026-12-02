@@ -1,8 +1,12 @@
 <?php
+if (basename($_SERVER['PHP_SELF'] ?? '') === 'ai.php') {
+    require_once __DIR__ . '/includes/auth.php';
+    require_login(true);
+}
 
 function getAIInsight($nama, $jumlah, $status) {
 
-    $apiKey = ""; // Tambahkan API key OpenAI jika diperlukan
+    $apiKey = getenv('OPENAI_API_KEY') ?: ''; // Diambil dari environment variable
 
     // =========================
     // 🔥 JIKA PAKAI AI BENERAN
@@ -24,6 +28,8 @@ function getAIInsight($nama, $jumlah, $status) {
         curl_setopt($ch, CURLOPT_URL, "https://api.openai.com/v1/chat/completions");
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_POST, true);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 5);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 3);
         curl_setopt($ch, CURLOPT_HTTPHEADER, [
             "Content-Type: application/json",
             "Authorization: Bearer " . $apiKey

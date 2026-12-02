@@ -1,17 +1,34 @@
 <?php
-include __DIR__ . '/config/koneksi.php';
+require_once __DIR__ . '/includes/auth.php';
+require_login();
+require_once __DIR__ . '/config/koneksi.php';
 
-$id   = intval($_GET['id'] ?? 0);
-$data = $conn->query("SELECT * FROM barang_keluar WHERE id=$id")->fetch_assoc();
-
-if(!$data) { die("Data tidak ditemukan."); }
-
-// Update status ke 'kirim' saat surat jalan dibuka
-if($data['status'] === 'siap') {
-    $conn->query("UPDATE barang_keluar SET status='kirim' WHERE id=$id");
+$id = intval($_GET['id'] ?? 0);
+if ($id <= 0) {
+    http_response_code(400);
+    die("ID surat jalan tidak valid.");
 }
 
-$no_surat  = 'SJ-' . date('Ymd') . '-' . str_pad($id, 4, '0', STR_PAD_LEFT);
+$stmt = $conn->prepare("SELECT * FROM barang_keluar WHERE id = ?");
+$stmt->bind_param("i", $id);
+$stmt->execute();
+$data = $stmt->get_result()->fetch_assoc();
+$stmt->close();
+
+if (!$data) {
+    http_response_code(404);
+    die("Data pengiriman tidak ditemukan.");
+}
+
+// Update status ke 'kirim' secara atomik saat surat jalan dibuka
+if ($data['status'] === 'siap') {
+    $upd = $conn->prepare("UPDATE barang_keluar SET status = 'kirim' WHERE id = ? AND status = 'siap'");
+    $upd->bind_param("i", $id);
+    $upd->execute();
+    $upd->close();
+}
+
+$no_surat  = 'SJ-' . date('Ymd') . '-' . str_pad((string)$id, 4, '0', STR_PAD_LEFT);
 $tanggal   = date('d F Y');
 ?>
 <!DOCTYPE html>
